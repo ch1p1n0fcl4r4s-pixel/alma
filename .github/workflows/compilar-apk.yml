@@ -2,25 +2,108 @@ name: Compilar APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   apk:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Preparar Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
-      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Preparar Node 20
+        uses: actions/setup-node@v4
         with:
-          gradle-version: '8.11.1'
-      - name: Compilar la app
-        run: gradle assembleDebug --stacktrace
-      - uses: actions/upload-artifact@v4
+          node-version: '20'
+
+      # Agarra el zip que haya, se llame como se llame, y acomoda la app
+      # en la carpeta www aunque el zip no la traiga.
+      - name: Extraer la app
+        run: |
+          echo "--- esto es lo que hay en el repositorio ---"
+          ls -la
+          if ! ls *.zip >/dev/null 2>&1; then
+            echo "ERROR: no hay ningun archivo .zip en el repositorio."
+            echo "Sube el zip de la aplicacion y vuelve a intentar."
+            exit 1
+          fi
+          ARCHIVO=$(ls *.zip | head -n 1)
+          echo "--- usando $ARCHIVO ---"
+          unzip -o "$ARCHIVO"
+          if [ ! -f www/index.html ]; then
+            echo "El zip no traia la carpeta www; buscando el index.html..."
+            RUTA=$(find . -name index.html -not -path "./node_modules/*" -not -path "./www/*" | head -n 1)
+            if [ -z "$RUTA" ]; then
+              echo "ERROR: el zip no contiene ningun index.html."
+              exit 1
+            fi
+            mkdir -p www
+            cp "$RUTA" www/index.html
+            echo "Copiado desde $RUTA"
+          fi
+          echo "--- la app quedo asi ---"
+          ls -R www
+
+      - name: Instalar Capacitor
+        run: |
+          npm init -y
+          npm install @capacitor/core@6.2.0 @capacitor/android@6.2.0
+          npm install -D @capacitor/cli@6.2.0 @capacitor/assets@3.0.5
+
+      - name: Crear el proyecto de Android
+        run: |
+          NOMBRE="${{ github.event.repository.name }}"
+          PAQUETE=$(echo "$NOMBRE" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')
+          echo "Aplicacion: $NOMBRE   paquete: mx.edu.itlc.$PAQUETE"
+          npx cap init "$NOMBRE" "mx.edu.itlc.$PAQUETE" --web-dir=www
+          npx cap add android
+
+      # Solo si la app de verdad usa el microfono. Pedir un permiso que no
+      # se ocupa queda feo y Android se lo reclama a uno.
+      - name: Pedir el permiso del microfono si hace falta
+        run: |
+          if grep -q "getUserMedia" www/index.html; then
+            RUTA=android/app/src/main/AndroidManifest.xml
+            sed -i 's|</manifest>|    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <uses-feature android:name="android.hardware.microphone" android:required="false" />\n</manifest>|' $RUTA
+            grep -q RECORD_AUDIO $RUTA || { echo "ERROR: no se pudo agregar el permiso"; exit 1; }
+            echo "Permiso del microfono agregado."
+          else
+            echo "Esta app no usa el microfono; no se pide ningun permiso."
+          fi
+
+      - name: Generar los iconos de la app
+        run: |
+          if [ -f assets/icon.png ]; then
+            npx @capacitor/assets generate --android
+          else
+            echo "No hay assets/icon.png; se queda el icono de por defecto."
+          fi
+
+      - name: Compilar el APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Guardar el APK como artefacto
+        uses: actions/upload-artifact@v4
         with:
-          name: Alma-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publicar el APK para descarga directa
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: APK ${{ github.run_number }}
+          files: android/app/build/outputs/apk/debug/app-debug.apk
